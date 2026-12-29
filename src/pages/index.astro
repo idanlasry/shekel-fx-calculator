@@ -1,0 +1,191 @@
+---
+// Shekel FX calculator — home page
+// Keep the <style is:global> block: all its rules are scoped under .fx-app.
+import { DEFAULT_MARKUP } from "../lib/fx";
+export const prerender = true; // static page; only /api/boi-rate runs on request
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Shekel FX Calculator</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+</head>
+<body class="fx-body">
+<main class="fx-app">
+  <header>
+    <h1>Shekel FX Calculator</h1>
+    <p class="sub">Shekel amount → USD / EUR at the Bank of Israel representative rate, with an optional markup</p>
+  </header>
+
+  <form id="fx-form" novalidate>
+    <div class="row">
+      <label for="fx-date">Payment date
+        <input type="date" id="fx-date" required />
+      </label>
+      <label for="fx-ils">Amount paid (₪)
+        <input type="number" id="fx-ils" min="0" step="0.01" inputmode="decimal" value="10000" required />
+      </label>
+    </div>
+    <div class="row">
+      <div>
+        <span class="lbl" id="fx-cur-lbl">Currency</span>
+        <div class="cur" role="group" aria-labelledby="fx-cur-lbl">
+          <button type="button" data-cur="USD" aria-pressed="false">USD $</button>
+          <button type="button" data-cur="EUR" aria-pressed="true">EUR €</button>
+        </div>
+      </div>
+      <label for="fx-markup">Markup on rate (₪)
+        <input type="number" id="fx-markup" step="0.01" value={DEFAULT_MARKUP} />
+      </label>
+    </div>
+  </form>
+
+  <section class="result" id="fx-result" aria-live="polite"><p class="sub">Getting the rate…</p></section>
+
+  <p class="foot">
+    Source: Bank of Israel representative rates (series RER_USD_ILS / RER_EUR_ILS). If there is no
+    rate for the chosen date (weekend or holiday), the last published rate before it is used and marked.
+  </p>
+</main>
+
+<script>
+  import { convert, todayInIsrael, type Currency } from "../lib/fx";
+
+  const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+  const dateEl = $<HTMLInputElement>("fx-date");
+  const ilsEl = $<HTMLInputElement>("fx-ils");
+  const markupEl = $<HTMLInputElement>("fx-markup");
+  const out = $<HTMLElement>("fx-result");
+  const curBtns = document.querySelectorAll<HTMLButtonElement>(".fx-app .cur button");
+
+  let currency: Currency = "EUR";
+  const cache = new Map<string, any>();
+  let runId = 0;
+
+  const fmtDate = (s: string) => s.split("-").reverse().join("/");
+  const money = (n: number, c: string) =>
+    new Intl.NumberFormat("en-US", { style: "currency", currency: c, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n);
+  const esc = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
+  const err = (msg: string) => { out.innerHTML = `<p class="err">${esc(msg)}</p>`; };
+
+  async function getRate(cur: Currency, date: string) {
+    const key = `${cur}|${date}`;
+    if (cache.has(key)) return cache.get(key);
+    const res = await fetch(`/api/boi-rate?currency=${cur}&date=${date}`);
+    const data = await res.json().catch(() => ({ error: "Bad response from server" }));
+    if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
+    cache.set(key, data);
+    return data;
+  }
+
+  async function run() {
+    const id = ++runId;
+    const date = dateEl.value;
+    const ils = parseFloat(ilsEl.value);
+    const markup = parseFloat(markupEl.value);
+
+    if (!date) return err("Choose a payment date.");
+    if (date > todayInIsrael()) return err("That date is in the future. Rates exist only up to today.");
+    if (!(ils > 0)) return err("Enter the amount paid in shekels (more than 0).");
+    if (isNaN(markup)) return err("Enter a markup (use 0 for none).");
+
+    out.innerHTML = `<p class="sub">Getting the rate…</p>`;
+    let r;
+    try { r = await getRate(currency, date); }
+    catch (e) {
+      if (id === runId) err(`Couldn't get the Bank of Israel rate: ${(e as Error).message}. Try again in a minute.`);
+      return;
+    }
+    if (id !== runId) return;
+
+    const { rateUsed, foreign } = convert(ils, r.boiRate, markup);
+    const ilsTxt = ils.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    out.innerHTML = `
+      <div>
+        <div class="sub">Amount in ${currency}</div>
+        <div class="big">${esc(money(foreign, currency))}</div>
+      </div>
+      <table>
+        <tr><td>Amount paid</td><td>₪${ilsTxt}</td></tr>
+        <tr><td>BOI rate, ${fmtDate(r.rateDate)}${r.fallback ? `<span class="chip">no rate on ${fmtDate(date)}</span>` : ""}</td><td>${r.boiRate.toFixed(4)}</td></tr>
+        <tr><td>Markup</td><td>${markup >= 0 ? "+" : ""}${markup.toFixed(4)}</td></tr>
+        <tr class="total"><td>Rate used (₪ per 1 ${currency})</td><td>${rateUsed.toFixed(4)}</td></tr>
+        <tr class="total"><td>₪${ils.toFixed(2)} ÷ ${rateUsed.toFixed(4)}</td><td>${foreign.toFixed(2)} ${currency}</td></tr>
+      </table>
+      <div class="verify">
+        <div class="sub">Verify at the source:</div>
+        <a href="https://www.boi.org.il/roles/markets/exchangerates/" target="_blank" rel="noopener">Bank of Israel rates page: enter ${fmtDate(r.rateDate)} in "תאריך" and press חיפוש. ${currency} should show ${r.boiRate.toFixed(4)}</a>
+        <a href="${esc(r.source)}" target="_blank" rel="noopener">BOI API: ${currency}/ILS on ${fmtDate(r.rateDate)}</a>
+      </div>
+      <div class="actions"><button type="button" id="fx-copy">Copy result</button><span id="fx-copied" class="sub"></span></div>`;
+
+    $("fx-copy").onclick = async () => {
+      const txt = `${fmtDate(date)} | ₪${ils.toFixed(2)} | rate ${rateUsed.toFixed(4)} (BOI ${r.boiRate.toFixed(4)} of ${fmtDate(r.rateDate)} + ${markup}) | ${foreign.toFixed(2)} ${currency}`;
+      try { await navigator.clipboard.writeText(txt); $("fx-copied").textContent = "Copied"; }
+      catch { $("fx-copied").textContent = "Copy not allowed. Select the text instead."; }
+    };
+  }
+
+  curBtns.forEach((b) => b.addEventListener("click", () => {
+    currency = b.dataset.cur as Currency;
+    curBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    run();
+  }));
+  [dateEl, ilsEl, markupEl].forEach((el) => el.addEventListener("input", run));
+  $("fx-form").addEventListener("submit", (e) => { e.preventDefault(); run(); });
+
+  const today = todayInIsrael();
+  dateEl.max = today;
+  dateEl.value = today;
+  run();
+</script>
+
+<style is:global>
+  .fx-body { margin: 0; background: #f4f6f5; }
+  .fx-app {
+    --bg:#f4f6f5; --surface:#fff; --ink:#18211e; --muted:#5d6b66; --line:#d7dfdc; --accent:#1f6f5c;
+    --warn-bg:#fff4d6; --warn-ink:#7a5300; --bad:#b3261e;
+    --font-body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",Arial,sans-serif;
+    --font-num:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;
+    max-width:560px; margin:0 auto; padding:32px 16px 48px; display:grid; gap:20px;
+    color:var(--ink); font-family:var(--font-body); font-size:16px; line-height:1.5; box-sizing:border-box;
+  }
+  @media (prefers-color-scheme: dark) {
+    .fx-body { background:#121816; }
+    .fx-app { --bg:#121816; --surface:#1b2320; --ink:#e6ece9; --muted:#9aa8a3; --line:#2e3a36; --accent:#5cc3a6;
+      --warn-bg:#3a2f12; --warn-ink:#f1cf7a; --bad:#ff8a80; color-scheme:dark; }
+  }
+  .fx-app *, .fx-app *::before, .fx-app *::after { box-sizing:border-box; }
+  .fx-app h1 { font-size:1.5rem; margin:0; font-weight:600; text-wrap:balance; }
+  .fx-app .sub { color:var(--muted); margin:4px 0 0; font-size:.95rem; }
+  .fx-app form { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:20px; display:grid; gap:16px; }
+  .fx-app .row { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:420px) { .fx-app .row { grid-template-columns:1fr; } }
+  .fx-app label, .fx-app .lbl { display:grid; gap:6px; font-size:.875rem; font-weight:500; color:var(--muted); }
+  .fx-app .lbl { margin-bottom:6px; }
+  .fx-app input { font:inherit; font-size:1rem; color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px 12px; width:100%; min-width:0; }
+  .fx-app input:focus-visible, .fx-app button:focus-visible, .fx-app a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .fx-app .cur { display:flex; gap:8px; }
+  .fx-app .cur button { flex:1; font:inherit; font-weight:600; padding:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); border-radius:6px; cursor:pointer; }
+  .fx-app .cur button[aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:var(--surface); }
+  .fx-app .result { background:var(--surface); border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:10px; padding:20px; display:grid; gap:14px; }
+  .fx-app .big { font-family:var(--font-num); font-size:2.25rem; font-weight:500; font-variant-numeric:tabular-nums; line-height:1.1; overflow-wrap:anywhere; }
+  .fx-app table { width:100%; border-collapse:collapse; font-size:.9rem; }
+  .fx-app td { padding:6px 0; border-top:1px solid var(--line); }
+  .fx-app td:last-child { text-align:right; font-family:var(--font-num); font-variant-numeric:tabular-nums; }
+  .fx-app tr.total td { font-weight:600; }
+  .fx-app .chip { display:inline-block; font-size:.75rem; padding:2px 8px; border-radius:999px; background:var(--warn-bg); color:var(--warn-ink); margin-left:6px; }
+  .fx-app .err { color:var(--bad); font-weight:500; margin:0; }
+  .fx-app .verify { display:grid; gap:6px; padding-top:12px; border-top:1px solid var(--line); font-size:.9rem; }
+  .fx-app .verify a { color:var(--accent); font-weight:500; }
+  .fx-app .actions { display:flex; gap:10px; align-items:center; }
+  .fx-app .actions button { font:inherit; font-size:.875rem; padding:8px 14px; border:1px solid var(--line); background:var(--bg); color:var(--ink); border-radius:6px; cursor:pointer; }
+  .fx-app .foot { font-size:.8rem; color:var(--muted); margin:0; }
+  @media (prefers-reduced-motion: reduce) { .fx-app * { transition:none !important; } }
+</style>
+</body>
+</html>
